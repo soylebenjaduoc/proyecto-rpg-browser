@@ -8,9 +8,15 @@ import {
   HEIGHT_PX,
   buildTileMap,
   FurniDef,
-  findPath
+  findPath,
+  ZoneId
 } from '@shared/data';
 import { Player } from '../game/player';
+import { Net } from '../net';
+import { RemotePlayersManager } from '../game/remotePlayers';
+import { initChatUI, addChatMessage, addSystemMessage, setConnectionStatus, isChatInputFocused } from '../ui/chat';
+import { ChatBubbleManager } from '../game/chatBubble';
+import type { PlayerState } from '@shared/data';
 
 const ROOM_W = 16;
 const ROOM_H = 16;
@@ -40,6 +46,15 @@ export class RefugeScene extends Phaser.Scene {
   private hoverGfx!: Phaser.GameObjects.Graphics;
   private pathGfx!: Phaser.GameObjects.Graphics;
   private hoveredTile: { tx: number; ty: number; z: number } | null = null;
+  private net!: Net;
+  private remotePlayers!: RemotePlayersManager;
+  private chatUnsub: (() => void) | null = null;
+  private unsubs: (() => void)[] = [];
+  private chatContainer: HTMLDivElement | null = null;
+  private chatBubbles!: ChatBubbleManager;
+  private zoneOnConnect: ZoneId | null = null;
+  private spawnOnConnect: { x: number; y: number; z: number } | null = null;
+  private isTransitioning = false;
 
   constructor() {
     super('RefugeScene');
@@ -59,6 +74,60 @@ export class RefugeScene extends Phaser.Scene {
 
   create() {
     this.input.mouse?.disableContextMenu();
+
+    // Inicializar Net singleton
+    this.net = Net.getInstance();
+    this.remotePlayers = new RemotePlayersManager(this, worldToIso);
+    this.chatBubbles = new ChatBubbleManager(this);
+    this.chatContainer = null;
+
+    // UI de chat (idempotente al cambiar de escena); guardamos unsubscribe para limpiar en shutdown
+    const chatInit = initChatUI(
+      (text: string) => {
+        const s = this.player.sprite;
+        this.chatBubbles.show('self', text, () => ({
+          x: s.x,
+          y: s.y - s.displayHeight * s.originY - 10
+        }));
+        this.net.sendChat(text);
+      },
+      this.net.getName(),
+      ((name: string) => this.net.setName(name))
+    );
+    this.unsubs.push(chatInit);
+
+    // En conexión inicial, guardamos el zone y spawn para posible reconexión
+    this.net.ensureConnected();
+
+    // Suscripciones a eventos del servidor
+    this.unsubs.push(
+      this.net.on('world:snapshot', (payload) => this.handleWorldSnapshot(payload))
+    );
+    this.unsubs.push(
+      this.net.on('player:joined', (player) => this.remotePlayers.upsert(player))
+    );
+    this.unsubs.push(
+      this.net.on('player:moved', (player) => this.remotePlayers.upsert(player))
+    );
+    this.unsubs.push(
+      this.net.on('player:left', (payload) => {
+        this.remotePlayers.remove(payload.id);
+        this.chatBubbles.removeOwner(payload.id);
+      })
+    );
+    this.unsubs.push(
+      this.net.on('chat:message', (msg) => {
+        addChatMessage(msg);
+        if (msg.playerId !== this.net.getSelfId()) {
+          this.chatBubbles.show(msg.playerId, msg.text, () => this.remotePlayers.getScreenAnchor(msg.playerId));
+        }
+      })
+    );
+    this.unsubs.push(
+      this.net.onConnectionStatus((connected) => setConnectionStatus(connected))
+    );
+
+    this.isTransitioning = false;
 
     // Piso damero 16x16
     const floorGfx = this.add.graphics().setDepth(-10000);
@@ -209,7 +278,52 @@ export class RefugeScene extends Phaser.Scene {
 
     this.scale.on('resize', this.onResize, this);
     this.onResize();
-    this.events.once('shutdown', () => this.scale.off('resize', this.onResize, this));
+    this.events.once('shutdown', () => {
+      this.scale.off('resize', this.onResize, this);
+      this.remotePlayers.destroy();
+      this.chatBubbles.destroy();
+      this.unsubs.forEach(unsub => unsub());
+      this.unsubs.length = 0;
+    });
+  }
+
+  sendLocalPlayerMove() {
+    if (!this.net) return;
+    const { dir, flipX } = this.player.facing;
+    this.net.sendMove('RefugeScene', this.player.worldPos.x, this.player.worldPos.y, this.player.worldZ, dir, flipX);
+  }
+
+  handleWorldSnapshot(payload: { selfId: string; self: PlayerState; players: PlayerState[] }) {
+    const { selfId, self, players } = payload;
+    // Guardar selfId para identificar mensajes propios
+    this.net.setSelfId(selfId);
+    // Si es la conexión inicial y el zone cambió, guardar para posible reconexión
+    if (this.zoneOnConnect === null) {
+      this.zoneOnConnect = self.zone;
+      this.spawnOnConnect = { x: self.x, y: self.y, z: self.z };
+    }
+    // Si el snapshot dice que el jugador está en WorldScene (no Refuge),
+    // cambiar automáticamente a WorldScene con las coordenadas restauradas
+    if (self.zone !== 'RefugeScene') {
+      // Es WorldScene: cambiar de escena en lugar de quedarse en Refuge fuera del suelo
+      this.scene.start('WorldScene', { x: self.x, y: self.y, z: self.z, dir: self.dir, flipX: self.flipX });
+      return;
+    }
+    // Si snapshot dice RefugeScene y estamos en RefugeScene, mantener escena actual
+    // La escena ya está corriendo, solo actualizar estado
+    this.applyLocalPlayerState(self);
+    this.remotePlayers.syncSnapshot(players);
+  }
+
+  applyLocalPlayerState(self: PlayerState) {
+    this.player.worldPos = { x: self.x, y: self.y };
+    this.player.worldZ = self.z;
+    this.player.facing = { dir: self.dir, flipX: self.flipX };
+    const isoPos = worldToIso(self.x, self.y, self.z);
+    this.player.sprite.setPosition(isoPos.x, isoPos.y);
+    this.player.sprite.setFlipX(self.flipX);
+    this.player.sprite.setDepth(depthKeyTile(self.x, self.y, self.z));
+    this.player.sprite.setTint(self.dir === 'SE' ? 0x22c55e : 0x3b82f6);
   }
 
   pickTileExact(pointer: Phaser.Input.Pointer): { tx: number; ty: number; z: number } | null {
@@ -227,6 +341,12 @@ export class RefugeScene extends Phaser.Scene {
   }
 
   update(_time: number, dt: number) {
+    // Si el input focado es el chat, no procesar atajos de movimiento/teclado
+    if (isChatInputFocused()) {
+      this.remotePlayers.update(dt);
+      return;
+    }
+
     this.player.update(
       dt / 1000,
       (wx, wy) => this.tileMap[Math.floor(wx)]?.[Math.floor(wy)]?.surfaceZ ?? 0
@@ -236,10 +356,23 @@ export class RefugeScene extends Phaser.Scene {
       this.pathGfx.clear();
     }
 
+    // Enviar movimiento del jugador local (~60ms throttle)
+    this.sendLocalPlayerMove();
+
+    // Actualizar jugadores remotos
+    this.remotePlayers.update(dt);
+
+    // Actualizar burbujas de chat
+    this.chatBubbles.update(dt);
+
     const dx = this.player.worldPos.x - PORTAL_X;
     const dy = this.player.worldPos.y - PORTAL_Y;
     if (Math.hypot(dx, dy) < 0.7) {
-      this.scene.start('WorldScene');
+      if (!this.isTransitioning) {
+        this.isTransitioning = true;
+        this.net.sendZone('WorldScene');
+        this.scene.start('WorldScene');
+      }
       return;
     }
 
@@ -265,5 +398,14 @@ export class RefugeScene extends Phaser.Scene {
     this.cameras.main.setZoom(Math.min((w * 0.78) / (ROOM_W * TILE_W), (h * 0.78) / (ROOM_H * TILE_H)));
     const c = worldToIso(ROOM_W / 2, ROOM_H / 2);
     this.cameras.main.centerOn(c.x, c.y);
+  }
+
+  destroy() {
+    this.remotePlayers.destroy();
+    this.unsubs.forEach(unsub => unsub());
+    this.unsubs.length = 0;
+    if (this.chatContainer) {
+      this.chatContainer.remove();
+    }
   }
 }

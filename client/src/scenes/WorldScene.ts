@@ -14,9 +14,16 @@ import {
   SPAWN_X,
   SPAWN_Y,
   BOSS_GATES,
-  getWorldTile
+  getWorldTile,
+  depthKeyEntity,
+  ZoneId
 } from '@shared/data';
 import { Player } from '../game/player';
+import { Net } from '../net';
+import { RemotePlayersManager } from '../game/remotePlayers';
+import { initChatUI, addChatMessage, addSystemMessage, setConnectionStatus, isChatInputFocused } from '../ui/chat';
+import { ChatBubbleManager } from '../game/chatBubble';
+import type { PlayerState } from '@shared/data';
 
 const WORLD_W = 1024;
 const WORLD_H = 1024;
@@ -50,9 +57,27 @@ export class WorldScene extends Phaser.Scene {
   private loadedChunks = new Map<string, { floorGfx: Phaser.GameObjects.Graphics; objs: Phaser.GameObjects.GameObject[] }>();
   private totalChunks = (WORLD_W / CHUNK_SIZE) * (WORLD_H / CHUNK_SIZE);
   private minimapHandler: () => void = () => this.scene.start('RefugeScene');
+  private pendingSpawn: Partial<PlayerState> | null = null;
+  private net!: Net;
+  private remotePlayers!: RemotePlayersManager;
+  private chatUnsub: (() => void) | null = null;
+  private unsubs: (() => void)[] = [];
+  private chatContainer: HTMLDivElement | null = null;
+  private chatBubbles!: ChatBubbleManager;
+  private zoneOnConnect: ZoneId | null = null;
+  private spawnOnConnect: { x: number; y: number; z: number } | null = null;
 
   constructor() {
     super('WorldScene');
+  }
+
+  init(self: PlayerState): void {
+    // Guardar posición para create() en lugar de instanciar Player aquí
+    if (self && typeof self.x === 'number' && typeof self.y === 'number') {
+      this.pendingSpawn = { x: self.x, y: self.y, z: self.z, dir: self.dir, flipX: self.flipX };
+    }
+    // Reset transient state so create() will create it fresh
+    this.pendingSpawn = this.pendingSpawn ?? {};
   }
 
   preload() {
@@ -70,17 +95,85 @@ export class WorldScene extends Phaser.Scene {
   create() {
     this.input.mouse?.disableContextMenu();
 
+    // Inicializar Net singleton
+    this.net = Net.getInstance();
+    this.remotePlayers = new RemotePlayersManager(this, worldToIso);
+    this.chatBubbles = new ChatBubbleManager(this);
+    this.chatContainer = null;
+
+    // UI de chat (idempotente al cambiar de escena); guardamos unsubscribe para limpiar en shutdown
+    const chatInit = initChatUI(
+      (text: string) => {
+        // Respuesta instantánea 0 ms: muestra burbuja propia al enviar
+        const s = this.player.sprite;
+        this.chatBubbles.show('self', text, () => ({
+          x: s.x,
+          y: s.y - s.displayHeight * s.originY - 10
+        }));
+        this.net.sendChat(text);
+      },
+      this.net.getName(),
+      (name) => this.net.setName(name)
+    );
+    this.unsubs.push(chatInit);
+
+    this.net.ensureConnected();
+
+    // Suscripciones a eventos del servidor
+    this.unsubs.push(
+      this.net.on('world:snapshot', (payload) => this.handleWorldSnapshot(payload))
+    );
+    this.unsubs.push(
+      this.net.on('player:joined', (player) => this.remotePlayers.upsert(player))
+    );
+    this.unsubs.push(
+      this.net.on('player:moved', (player) => this.remotePlayers.upsert(player))
+    );
+    this.unsubs.push(
+      this.net.on('player:left', (payload) => {
+        this.remotePlayers.remove(payload.id);
+        this.chatBubbles.removeOwner(payload.id);
+      })
+    );
+    this.unsubs.push(
+      this.net.on('chat:message', (msg) => {
+        addChatMessage(msg);
+        if (msg.playerId !== this.net.getSelfId()) {
+          this.chatBubbles.show(msg.playerId, msg.text, () => this.remotePlayers.getScreenAnchor(msg.playerId));
+        }
+      })
+    );
+    this.unsubs.push(
+      this.net.onConnectionStatus((connected) => setConnectionStatus(connected))
+    );
+
     // Hover y picking con mouse
     this.input.on('pointermove', this.onPointerMove, this);
     this.input.on('pointerdown', this.onPointerDown, this);
 
     // Tecla H para regresar al Refugio (Q/W/E/R libres para habilidades Fase 3)
-    this.minimapHandler = () => this.scene.start('RefugeScene');
+    // Se captura tecla H solo si el input de chat no está focado; en shutdown se remueve
+    this.minimapHandler = () => {
+      if (isChatInputFocused()) return;
+      this.net.sendZone('RefugeScene', 5.5, 5.5, 0);
+      this.scene.start('RefugeScene');
+    };
     this.input.keyboard?.on('keydown-H', this.minimapHandler);
 
-    // Piso dibujado por chunks optimizados (updateChunks/createChunk)
-    this.player = new Player(this, 'playerPlaceholder', SPAWN_X + 0.5, SPAWN_Y + 0.5);
-    this.player.worldZ = 0;
+    // Crear jugador: usar pendingSpawn si viene de init (cambio de escena),
+    // o spawn por defecto. Aplica worldZ, facing, flipX desde pendingSpawn.
+    const spawnX = this.pendingSpawn?.x ?? SPAWN_X + 0.5;
+    const spawnY = this.pendingSpawn?.y ?? SPAWN_Y + 0.5;
+    this.player = new Player(this, 'playerPlaceholder', spawnX, spawnY);
+    if (this.pendingSpawn) {
+      this.player.worldZ = this.pendingSpawn.z ?? 0;
+      this.player.facing = { dir: this.pendingSpawn.dir ?? 'SE', flipX: this.pendingSpawn.flipX ?? false };
+      this.player.sprite.setFlipX(this.pendingSpawn.flipX ?? false);
+    } else {
+      this.player.worldZ = 0;
+    }
+    // Limpiar pendingSpawn después de usarlo
+    this.pendingSpawn = null;
 
     this.pathGfx = this.add.graphics().setDepth(100000);
     this.hoverGfx = this.add.graphics().setDepth(100001);
@@ -107,7 +200,53 @@ export class WorldScene extends Phaser.Scene {
       this.input.off('pointerdown', this.onPointerDown);
       const mm = document.getElementById('minimap');
       if (mm) mm.style.display = 'none';
+      this.remotePlayers.destroy();
+      this.chatBubbles.destroy();
+      // Limpiar subs de chat
+      chatInit?.();
+      this.unsubs.forEach(unsub => unsub());
+      this.unsubs.length = 0;
+      if (this.chatContainer) {
+        this.chatContainer.remove();
+      }
     });
+  }
+
+  sendLocalPlayerMove() {
+    if (!this.net) return;
+    const { dir, flipX } = this.player.facing;
+    this.net.sendMove('WorldScene', this.player.worldPos.x, this.player.worldPos.y, this.player.worldZ, dir, flipX);
+  }
+
+  handleWorldSnapshot(payload: { selfId: string; self: PlayerState; players: PlayerState[] }) {
+    const { selfId, self, players } = payload;
+    // Guardar selfId para identificar mensajes propios
+    this.net.setSelfId(selfId);
+    if (this.zoneOnConnect === null) {
+      this.zoneOnConnect = self.zone;
+      this.spawnOnConnect = { x: self.x, y: self.y, z: self.z };
+    }
+    if (self.zone !== 'WorldScene') {
+      this.zoneOnConnect = self.zone;
+      this.spawnOnConnect = { x: self.x, y: self.y, z: self.z };
+      if (self.zone === 'RefugeScene') {
+        this.scene.start('RefugeScene');
+        return;
+      }
+    }
+    this.applyLocalPlayerState(self);
+    this.remotePlayers.syncSnapshot(players);
+  }
+
+  applyLocalPlayerState(self: PlayerState) {
+    this.player.worldPos = { x: self.x, y: self.y };
+    this.player.worldZ = self.z;
+    this.player.facing = { dir: self.dir, flipX: self.flipX };
+    const isoPos = worldToIso(self.x, self.y, self.z);
+    this.player.sprite.setPosition(isoPos.x, isoPos.y);
+    this.player.sprite.setFlipX(self.flipX);
+    this.player.sprite.setDepth(depthKeyEntity(self.x, self.y, self.z));
+    this.player.sprite.setTint(self.dir === 'SE' ? 0x22c55e : 0x3b82f6);
   }
 
   pickTileExact(pointer: Phaser.Input.Pointer): { tx: number; ty: number; z: number } | null {
@@ -130,6 +269,14 @@ export class WorldScene extends Phaser.Scene {
   }
 
   update(time: number, dt: number) {
+    // Si el input focado es el chat, no procesar atajos de movimiento/teclado
+    if (isChatInputFocused()) {
+      this.remotePlayers.update(dt);
+      // Still update minimap and other non-movement things
+      this.updateMinimap();
+      return;
+    }
+
     // Mundo y jugador - usar getWorldTile para superficieZ
     this.player.update(
       dt / 1000,
@@ -143,7 +290,16 @@ export class WorldScene extends Phaser.Scene {
     // Streaming de chunks 16x16 lazy
     this.updateChunks();
 
-    // Debug: zona, tier, posición, Z, path length, chunks, zoom, tecla H
+    // Enviar movimiento del jugador local (~60ms throttle)
+    this.sendLocalPlayerMove();
+
+    // Actualizar jugadores remotos
+    this.remotePlayers.update(dt);
+
+    // Actualizar burbujas de chat
+    this.chatBubbles.update(dt);
+
+    // Debug: FPS, zona, tier, posición, Z, path length, chunks, zoom, tecla H
     const debug = document.getElementById('debug');
     if (debug) {
       const hoverTxt = this.hoveredTile
@@ -317,6 +473,7 @@ export class WorldScene extends Phaser.Scene {
   }
 
   onPointerMove = (pointer: Phaser.Input.Pointer) => {
+    if (isChatInputFocused()) return;
     const hovered = this.pickTileExact(pointer);
     this.hoveredTile = hovered;
     const g = this.hoverGfx;
@@ -332,7 +489,8 @@ export class WorldScene extends Phaser.Scene {
   };
 
   onPointerDown = (pointer: Phaser.Input.Pointer) => {
-    if (pointer.button !== 2) return; // botón derecho
+    if (isChatInputFocused()) return;
+    if (pointer.button !== 2) return;
     const picked = this.pickTileExact(pointer);
     if (!picked) return;
 
